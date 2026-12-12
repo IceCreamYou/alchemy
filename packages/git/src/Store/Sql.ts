@@ -66,6 +66,16 @@ export const REPO_DDL: ReadonlyArray<string> = [
   staged_push TEXT
 ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS idx_objects_staged ON objects(staged_push) WHERE staged_push IS NOT NULL`,
+  // Pushes that staged a row another push owns (`objects.staged_push`, not
+  // yet committed): the row goes live when any of its pushes commits, and
+  // is deleted only when the last of them aborts (ObjectStore.ts
+  // `commitStagedSync`, `releaseStagedSync`).
+  `CREATE TABLE IF NOT EXISTS staged_owners (
+  push_id TEXT NOT NULL,
+  oid     TEXT NOT NULL,
+  PRIMARY KEY (push_id, oid)
+) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS idx_staged_owners_oid ON staged_owners(oid)`,
   // commit graph for closure/negotiation walks (populated at ingest)
   `CREATE TABLE IF NOT EXISTS commits (
   oid         TEXT PRIMARY KEY,
