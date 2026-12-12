@@ -35,7 +35,7 @@ import {
   type ObjectSource,
 } from "../Protocol/Store.ts";
 import * as Zlib from "../Protocol/Zlib.ts";
-import { objectKey, packKeyOfRow } from "./Keys.ts";
+import { objectWriteKey, packKeyOfRow } from "./Keys.ts";
 import type { ObjectMetaRow, SqlClient } from "./Sql.ts";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -176,6 +176,87 @@ export const freshenSync = (raw: cf.SqlStorage, oids: ReadonlyArray<string>): vo
 };
 
 /**
+ * Rows visible to push `?` (bind the push id twice): live rows, its own
+ * staged rows, and staged rows another push owns that it staged too.
+ */
+export const STAGED_BY =
+  "(staged_push = ? OR EXISTS (SELECT 1 FROM staged_owners so WHERE so.oid = objects.oid AND so.push_id = ?))";
+
+/**
+ * Records `pushId` as a second owner of the rows among `oids` that another
+ * push staged and has not committed. Called in the transaction whose
+ * `INSERT OR IGNORE` found them, so the other push cannot abort in between.
+ * Taking the row over instead (as alchemy did, to adopt a crashed push's
+ * rows) lost it when the other push committed and this one then aborted.
+ */
+export const shareStagedSync = (
+  raw: cf.SqlStorage,
+  oids: ReadonlyArray<string>,
+  pushId: string,
+): void => {
+  for (let at = 0; at < oids.length; at += 97) {
+    const part = oids.slice(at, at + 97);
+    raw.exec(
+      `INSERT OR IGNORE INTO staged_owners (push_id, oid)
+         SELECT ?, oid FROM objects
+          WHERE oid IN (${part.map(() => "?").join(", ")})
+            AND staged_push IS NOT NULL AND staged_push != ?
+            AND staged_push NOT IN (SELECT push_id FROM pushes WHERE state = 'committed')`,
+      pushId,
+      ...part,
+      pushId,
+    );
+  }
+};
+
+/**
+ * Inside the ref transaction that commits `pushId`: the rows it shares with
+ * a push still staging become its own, so they go live with it.
+ */
+export const commitStagedSync = (raw: cf.SqlStorage, pushId: string): void => {
+  raw.exec(
+    `UPDATE objects SET staged_push = ?
+      WHERE oid IN (SELECT oid FROM staged_owners WHERE push_id = ?)
+        AND staged_push IS NOT NULL AND staged_push != ?
+        AND staged_push NOT IN (SELECT push_id FROM pushes WHERE state = 'committed')`,
+    pushId,
+    pushId,
+    pushId,
+  );
+  raw.exec(`DELETE FROM staged_owners WHERE push_id = ?`, pushId);
+};
+
+/**
+ * Drops an aborted (or crashed) push's staged rows: a row another push
+ * also staged passes to that push; the rest are deleted (a commit a push
+ * adopted from a GC sweep, see {@link freshenStagedSync}, with its graph
+ * rows). The caller deletes the `pushes` row.
+ */
+export const releaseStagedSync = (raw: cf.SqlStorage, pushId: string): void => {
+  raw.exec(
+    `UPDATE objects SET staged_push =
+       (SELECT so.push_id FROM staged_owners so WHERE so.oid = objects.oid AND so.push_id != ? ORDER BY so.push_id LIMIT 1)
+      WHERE staged_push = ?
+        AND EXISTS (SELECT 1 FROM staged_owners so WHERE so.oid = objects.oid AND so.push_id != ?)`,
+    pushId,
+    pushId,
+    pushId,
+  );
+  // A push that now owns a row outright no longer shares it.
+  raw.exec(
+    `DELETE FROM staged_owners
+      WHERE EXISTS (SELECT 1 FROM objects o WHERE o.oid = staged_owners.oid AND o.staged_push = staged_owners.push_id)`,
+  );
+  raw.exec(`DELETE FROM staged_owners WHERE push_id = ?`, pushId);
+  for (const table of ["commit_parents", "commits"])
+    raw.exec(
+      `DELETE FROM ${table} WHERE oid IN (SELECT oid FROM objects WHERE staged_push = ? AND type = 1)`,
+      pushId,
+    );
+  raw.exec(`DELETE FROM objects WHERE staged_push = ?`, pushId);
+};
+
+/**
  * Freshens the objects a push's staged batch duplicates ({@link freshenSync}),
  * except those a GC sweep in progress may have partly deleted
  * ({@link doomedSync}): marking one would keep it, and a later push or ref
@@ -235,48 +316,6 @@ export const doomedSync = (raw: cf.SqlStorage, oids: ReadonlyArray<string>): Set
   return doomed;
 };
 
-/**
- * R2 keys being written by this isolate (oversize objects: their key is
- * the oid's, so a push can write one that GC queued for deletion) and keys
- * GC is deleting. A writer waits out a delete of its key, and a deleter
- * skips a key being written; together with the row check before a delete
- * (Jobs/Gc.ts `flushPendingDeletes`) and the row insert after a write,
- * neither can undo the other. Module state: every write and delete of a
- * repository's keys runs in its Durable Object's isolate.
- */
-const keysWriting = new Map<string, number>();
-const keysDeleting = new Set<string>();
-
-/** Claims `keys` for deletion, minus any being written; release with {@link releaseKeysForDelete}. */
-export const claimKeysForDelete = (keys: ReadonlyArray<string>): Array<string> => {
-  const claimed = keys.filter((key) => !keysWriting.has(key) && !keysDeleting.has(key));
-  for (const key of claimed) keysDeleting.add(key);
-  return claimed;
-};
-
-export const releaseKeysForDelete = (keys: ReadonlyArray<string>): void => {
-  for (const key of keys) keysDeleting.delete(key);
-};
-
-/** Runs `effect` (an R2 write of `key` and the row that references it) with the key claimed for writing. */
-const withKeyWrite = <A, E, R>(
-  key: string,
-  effect: Effect.Effect<A, E, R>,
-): Effect.Effect<A, E, R> =>
-  Effect.gen(function* () {
-    while (keysDeleting.has(key)) yield* Effect.sleep(10);
-    keysWriting.set(key, (keysWriting.get(key) ?? 0) + 1);
-    return yield* effect.pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          const n = (keysWriting.get(key) ?? 1) - 1;
-          if (n === 0) keysWriting.delete(key);
-          else keysWriting.set(key, n);
-        }),
-      ),
-    );
-  });
-
 export interface StagedObject {
   readonly oid: Oid;
   /**
@@ -328,12 +367,13 @@ export interface ObjectStore extends ObjectSource {
    * Stages one resolved object for `pushId` (DESIGN.md §3.6 step 4).
    *
    * Placement policy: compressed size > 1 MiB ⇒ the bytes are written to R2
-   * **first** (`{repoId}/objects/{oid}`, content-addressed so re-runs are
-   * idempotent), then the metadata row; otherwise the row carries the BLOB.
+   * **first** (`{repoId}/objects/{oid}.{nonce}`, a key per write), then the
+   * metadata row; otherwise the row carries the BLOB.
    *
-   * Existing oids are skipped (idempotent re-push). A row left staged by a
-   * **different** (crashed) push is adopted — re-stamped with this `pushId`
-   * so the connectivity check and the final live-flip see it.
+   * Existing oids are skipped (idempotent re-push). A row staged by a
+   * **different** push that has not committed (a concurrent or crashed one)
+   * is shared: this push owns it too ({@link shareStagedSync}), so it goes
+   * live when either commits and is deleted only if both abort.
    */
   readonly insertStaged: (
     pushId: string,
@@ -478,8 +518,9 @@ export const makeObjectStore = (options: ObjectStoreOptions): ObjectStore => {
   ): Effect.Effect<ZDataRow | undefined, StoreError> =>
     sql.first<ZDataRow>(
       `SELECT oid, location, zdata, r2_key, pack_id, pack_offset, zsize
-         FROM objects WHERE oid = ? AND (${LIVE_OBJECTS} OR staged_push = ?)`,
+         FROM objects WHERE oid = ? AND (${LIVE_OBJECTS} OR ${STAGED_BY})`,
       oid,
+      pushId,
       pushId,
     );
 
@@ -641,50 +682,39 @@ export const makeObjectStore = (options: ObjectStoreOptions): ObjectStore => {
     // it for this push (Jobs/Gc.ts).
     const existing = yield* sql.transactionSync((raw) => {
       freshenStagedSync(raw, [object.oid], pushId);
-      return raw
-        .exec<{ staged_push: string | null }>(
-          `SELECT staged_push FROM objects WHERE oid = ?`,
-          object.oid,
-        )
-        .toArray()[0];
+      // A row another push staged: this push owns it too (a crashed push's
+      // included), so it goes live if either commits.
+      shareStagedSync(raw, [object.oid], pushId);
+      return raw.exec(`SELECT 1 FROM objects WHERE oid = ?`, object.oid).toArray()[0];
     });
-    if (existing !== undefined) {
-      if (existing.staged_push !== null && existing.staged_push !== pushId) {
-        // Adopt a row left staged by a crashed push so this push's
-        // connectivity check and live-flip see it.
-        yield* sql.run(
-          `UPDATE objects SET staged_push = ? WHERE oid = ? AND staged_push IS NOT NULL`,
-          pushId,
-          object.oid,
-        );
-      }
-      return "exists" as const;
-    }
+    if (existing !== undefined) return "exists" as const;
     if (object.zdata.byteLength > R2_OFFLOAD_THRESHOLD) {
       // R2 write FIRST, then the metadata row — a crash between the two
-      // leaves only a harmless content-addressed R2 orphan.
-      // The key is the oid's: GC may have queued it for deletion when it
-      // deleted an earlier copy, so the write and its row are fenced
-      // against that delete ({@link withKeyWrite}).
-      const key = objectKey(repoId, object.oid);
-      yield* withKeyWrite(
-        key,
-        Effect.gen(function* () {
-          yield* runBlob(blobs.put(key, object.zdata), `blob put ${key}`);
-          yield* sql.run(
-            `INSERT OR IGNORE INTO objects (oid, type, size, zsize, location, zdata, r2_key, staged_push)
-               VALUES (?, ?, ?, ?, 'r2', NULL, ?, ?)`,
-            object.oid,
-            object.type,
-            object.size,
-            object.zdata.byteLength,
-            key,
-            pushId,
-          );
-        }),
-      );
-    } else {
-      yield* sql.run(
+      // leaves only a harmless R2 orphan. Each write has a key of its own:
+      // GC may have queued the key of an earlier copy for deletion, and a
+      // delayed delete must never remove this one.
+      const key = objectWriteKey(repoId, object.oid);
+      yield* runBlob(blobs.put(key, object.zdata), `blob put ${key}`);
+      const inserted = yield* sql.transactionSync((raw) => {
+        const written = raw.exec(
+          `INSERT OR IGNORE INTO objects (oid, type, size, zsize, location, zdata, r2_key, staged_push)
+             VALUES (?, ?, ?, ?, 'r2', NULL, ?, ?)`,
+          object.oid,
+          object.type,
+          object.size,
+          object.zdata.byteLength,
+          key,
+          pushId,
+        ).rowsWritten;
+        // Another push inserted it meanwhile: share that row (this key is
+        // left for GC's orphan sweep).
+        if (written === 0) shareStagedSync(raw, [object.oid], pushId);
+        return written > 0;
+      });
+      return inserted ? ("inserted" as const) : ("exists" as const);
+    }
+    const inserted = yield* sql.transactionSync((raw) => {
+      const written = raw.exec(
         `INSERT OR IGNORE INTO objects (oid, type, size, zsize, location, zdata, staged_push)
            VALUES (?, ?, ?, ?, 'row', ?, ?)`,
         object.oid,
@@ -693,9 +723,11 @@ export const makeObjectStore = (options: ObjectStoreOptions): ObjectStore => {
         object.zdata.byteLength,
         toArrayBuffer(object.zdata),
         pushId,
-      );
-    }
-    return "inserted" as const;
+      ).rowsWritten;
+      if (written === 0) shareStagedSync(raw, [object.oid], pushId);
+      return written > 0;
+    });
+    return inserted ? ("inserted" as const) : ("exists" as const);
   });
 
   const readZDataOf = (oid: Oid): Stream.Stream<Uint8Array, StoreError> =>
@@ -985,7 +1017,7 @@ export const makeObjectStore = (options: ObjectStoreOptions): ObjectStore => {
         // written to SQLite at all. 7 bindings per row → 14 rows per
         // statement under the 100-parameter cap.
         const sorted = [...promoted].sort((a, b) => (a.oid < b.oid ? -1 : a.oid > b.oid ? 1 : 0));
-        const written = yield* sql.transactionSync((raw) => {
+        yield* sql.transactionSync((raw) => {
           // A row these duplicate is kept by GC from here on (Jobs/Gc.ts).
           freshenStagedSync(
             raw,
@@ -1008,23 +1040,21 @@ export const makeObjectStore = (options: ObjectStoreOptions): ObjectStore => {
                 pushId,
               );
             }
-            changed += raw.exec(
+            const rowsWritten = raw.exec(
               `INSERT OR IGNORE INTO objects (oid, type, size, zsize, location, zdata, pack_id, pack_offset, staged_push) VALUES ${values}`,
               ...bindings,
             ).rowsWritten;
+            // Rows another push staged: shared, in this transaction.
+            if (rowsWritten < part.length)
+              shareStagedSync(
+                raw,
+                part.map((object) => object.oid),
+                pushId,
+              );
+            changed += rowsWritten;
           }
           return changed;
         });
-        if (written < sorted.length) {
-          yield* sql.inChunks(
-            (ph) =>
-              `UPDATE objects SET staged_push = ? WHERE oid IN (${ph})
-                 AND staged_push IS NOT NULL AND staged_push != ?
-                 AND staged_push NOT IN (SELECT push_id FROM pushes WHERE state = 'committed')`,
-            sorted.map((object) => object.oid),
-            { prefix: [pushId], suffix: [pushId] },
-          );
-        }
       }
       if (inline.length === 0) return;
 
@@ -1046,7 +1076,7 @@ export const makeObjectStore = (options: ObjectStoreOptions): ObjectStore => {
       // rows instead of one per row. On production CPU each statement
       // execution costs far more than binding six more parameters, and
       // staging was the largest slice of a push's ingest (7 s of 30 s).
-      const written = yield* sql.transactionSync((raw) => {
+      yield* sql.transactionSync((raw) => {
         // A row these duplicate is kept by GC from here on (Jobs/Gc.ts).
         freshenStagedSync(
           raw,
@@ -1065,29 +1095,28 @@ export const makeObjectStore = (options: ObjectStoreOptions): ObjectStore => {
             `INSERT OR IGNORE INTO objects (oid, type, size, zsize, location, zdata, staged_push) VALUES ${values}`,
             ...bindings,
           );
+          // Only when INSERT OR IGNORE skipped rows can some belong to
+          // another push still staging (or crashed): shared, in this
+          // transaction, so that push cannot abort them away in between.
+          if (cursor.rowsWritten < part.length)
+            shareStagedSync(
+              raw,
+              part.map((row) => row.oid),
+              pushId,
+            );
           changed += cursor.rowsWritten;
         }
         return changed;
       });
-      // Every row was new: nothing to adopt. Only when INSERT OR IGNORE
-      // skipped rows can some belong to a crashed push and need re-stamping.
-      if (written >= rows.length) return;
-      yield* sql.inChunks(
-        (ph) =>
-          `UPDATE objects SET staged_push = ? WHERE oid IN (${ph})
-             AND staged_push IS NOT NULL AND staged_push != ?
-             AND staged_push NOT IN (SELECT push_id FROM pushes WHERE state = 'committed')`,
-        inline.map((object) => object.oid),
-        { prefix: [pushId], suffix: [pushId] },
-      );
     }),
     readPrepared: (pushId, oid, maxBytes) =>
       Effect.gen(function* () {
         if (!Number.isSafeInteger(maxBytes) || maxBytes < 0)
           return yield* StoreError.make({ reason: "invalid object size limit" });
         const row = yield* sql.first<ObjectMetaRow>(
-          `SELECT oid, type, size, zsize, location FROM objects WHERE oid = ? AND (${LIVE_OBJECTS} OR staged_push = ?)`,
+          `SELECT oid, type, size, zsize, location FROM objects WHERE oid = ? AND (${LIVE_OBJECTS} OR ${STAGED_BY})`,
           oid,
+          pushId,
           pushId,
         );
         if (row === undefined) return undefined;
@@ -1128,12 +1157,13 @@ export const makeObjectStore = (options: ObjectStoreOptions): ObjectStore => {
           const usable = doomed.size === 0 ? unique : unique.filter((oid) => !doomed.has(oid));
           freshenSync(raw, usable);
           const found = new Set<string>();
-          for (let at = 0; at < usable.length; at += 99) {
-            const part = usable.slice(at, at + 99);
+          for (let at = 0; at < usable.length; at += 98) {
+            const part = usable.slice(at, at + 98);
             for (const row of raw
               .exec<{ oid: string }>(
-                `SELECT oid FROM objects WHERE oid IN (${part.map(() => "?").join(", ")}) AND (${LIVE_OBJECTS} OR staged_push = ?)`,
+                `SELECT oid FROM objects WHERE oid IN (${part.map(() => "?").join(", ")}) AND (${LIVE_OBJECTS} OR ${STAGED_BY})`,
                 ...part,
+                pushId,
                 pushId,
               )
               .toArray())

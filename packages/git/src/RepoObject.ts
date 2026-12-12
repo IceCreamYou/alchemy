@@ -148,8 +148,11 @@ import {
   type ObjectStore,
   type StagedObject,
   LIVE_OBJECTS,
+  STAGED_BY,
   doomedSync,
   freshenSync,
+  commitStagedSync,
+  releaseStagedSync,
 } from "./Store/ObjectStore.ts";
 import { blobRandomAccess } from "./Store/PackSource.ts";
 import {
@@ -3217,13 +3220,14 @@ export const GitRepoLive = GitRepo.make(
             if (options.recheck !== undefined && options.recheck.sweeps !== gcSweeps) {
               const oids = options.recheck.oids;
               let found = 0;
-              for (let at = 0; at < oids.length; at += 99) {
-                const part = oids.slice(at, at + 99);
+              for (let at = 0; at < oids.length; at += 98) {
+                const part = oids.slice(at, at + 98);
                 found += raw
                   .exec<{ n: number }>(
                     `SELECT COUNT(*) AS n FROM objects WHERE oid IN (${part.map(() => "?").join(", ")})
-                       AND (${LIVE_OBJECTS} OR staged_push = ?)`,
+                       AND (${LIVE_OBJECTS} OR ${STAGED_BY})`,
                     ...part,
+                    options.pushId ?? null,
                     options.pushId ?? null,
                   )
                   .toArray()[0]!.n;
@@ -3284,6 +3288,8 @@ export const GitRepoLive = GitRepo.make(
             }
             if (anyOk || options.commands.length === 0) {
               if (options.pushId !== undefined) {
+                // Rows it shares with a push still staging become its own.
+                commitStagedSync(raw, options.pushId);
                 // Committing the push row is what makes its objects live
                 // (LIVE_OBJECTS, DESIGN §22.14); nulling `staged_push` on
                 // every row is a rewrite of the whole staged set and runs
@@ -3876,20 +3882,17 @@ export const GitRepoLive = GitRepo.make(
         );
         yield* sql.run(`DELETE FROM pushes WHERE state = 'committed'`);
         const cutoff = (yield* Clock.currentTimeMillis) - STAGING_TTL_MS;
-        // Graph rows of commits a push adopted from a GC sweep go with them.
-        for (const table of ["commit_parents", "commits"])
-          yield* sql.run(
-            `DELETE FROM ${table} WHERE oid IN
-               (SELECT oid FROM objects WHERE type = 1 AND staged_push IN
-                 (SELECT push_id FROM pushes WHERE state = 'staging' AND started_at < ?))`,
-            cutoff,
-          );
-        yield* sql.run(
-          `DELETE FROM objects WHERE staged_push IN
-             (SELECT push_id FROM pushes WHERE state = 'staging' AND started_at < ?)`,
+        // Crashed pushes: rows another push also staged pass to it; the
+        // rest go (ObjectStore.ts `releaseStagedSync`).
+        const crashed = yield* sql.all<{ push_id: string }>(
+          `SELECT push_id FROM pushes WHERE state = 'staging' AND started_at < ?`,
           cutoff,
         );
-        yield* sql.run(`DELETE FROM pushes WHERE state = 'staging' AND started_at < ?`, cutoff);
+        for (const { push_id } of crashed)
+          yield* sql.transactionSync((raw) => {
+            releaseStagedSync(raw, push_id);
+            raw.exec(`DELETE FROM pushes WHERE push_id = ? AND state = 'staging'`, push_id);
+          });
         yield* sql.run(`DELETE FROM jobs WHERE kind = 'gc'`);
       });
 
@@ -4746,16 +4749,10 @@ export const GitRepoLive = GitRepo.make(
               .exec<{ state: string }>(`SELECT state FROM pushes WHERE push_id = ?`, pushId)
               .toArray()[0];
             if (push?.state === "committed") return false;
-            // A commit the push adopted from a GC sweep (ObjectStore.ts
-            // `freshenStagedSync`) still has its graph rows: they go with it.
-            for (const table of ["commit_parents", "commits"])
-              raw.exec(
-                `DELETE FROM ${table} WHERE oid IN (SELECT oid FROM objects WHERE staged_push = ? AND type = 1)`,
-                pushId,
-              );
-            raw.exec(`DELETE FROM objects WHERE staged_push = ?`, pushId);
+            // Rows another push also staged pass to it; the rest go.
+            releaseStagedSync(raw, pushId);
             raw.exec(`DELETE FROM pushes WHERE push_id = ? AND state = 'staging'`, pushId);
-            // Another concurrent push may have adopted staged rows. Retain any
+            // Another concurrent push may share staged rows. Retain any
             // shared pack bytes even though this transaction has been aborted.
             for (const packId of packIds) {
               if (

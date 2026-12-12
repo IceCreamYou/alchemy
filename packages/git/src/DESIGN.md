@@ -2068,10 +2068,24 @@ materialized subquery over a table that holds at most the pushes whose
 flip is pending. The transaction commits the refs, the graph and the
 push row; the per-row rewrite runs after the response (`flipPush`, in
 the DO's `waitUntil`), and GC flips any committed push whose deferred
-flip never ran. A new push may adopt rows only from pushes that are not
+flip never ran. A new push shares rows only with pushes that are not
 committed, so a committed-unflipped row is never re-staged (and then
 GC'd) out from under a live object. Finalize on the delta-heavy push:
 0.7 s → the refs and graph alone; locally 50 ms → 2 ms.
+
+**Rows two pushes stage.** A push whose upload repeats a row another push
+staged and has not committed (a concurrent push of the same commit, or a
+crashed one) used to take the row over. When the first push then
+committed (its ref pointing at a row still staged by the second) and the
+second aborted (it lost the race for the same branch, or its client went
+away), the abort deleted an object a ref named. Now the second push is
+recorded as another owner (`staged_owners (push_id, oid)`, written in the
+transaction whose `INSERT OR IGNORE` met the row, so the owner cannot
+abort in between). Whichever owner commits takes the row over in its ref
+transaction, so it goes live with it; an abort passes each shared row to
+another owner and deletes only the rest; the staging GC does the same for
+crashed pushes. Reads on a push's behalf (its connectivity check, policy
+reads) see rows it owns either way.
 
 ### §22.15 Where the sweep stands
 
@@ -2155,10 +2169,12 @@ bundle builds planned spans in them), only after re-checking that no row
 references them again, and only while the repository has no forks.
 The packs a compaction merge replaces go through the same queue (they
 were deleted a minute later whatever forks still read them). An
-oversize object's key is its oid's, so a push can write a key GC queued
-when it deleted an earlier copy: the write and its row are fenced
-against the delete in the isolate (the delete skips a key being
-written; the write waits out a delete in flight).
+oversize object's key was its oid's, so a push could write a key GC had
+queued when it deleted an earlier copy, and the delayed delete could
+remove the new copy (an in-isolate fence covered only deletes this
+isolate had in flight). Each write now has a key of its own
+(`{oid}.{nonce}`); the queue keeps a key while a row names that exact
+key, and rows of the older form keep working.
 
 **The grace period is "unreachable at two marks this far apart"**, not
 object age: rows carry no arrival time, and a candidate's first-seen time

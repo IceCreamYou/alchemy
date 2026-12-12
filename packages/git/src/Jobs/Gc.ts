@@ -75,9 +75,9 @@ import * as Stream from "effect/Stream";
  * - *A fetch or bundle cut planned before an object was deleted* still
  *   reads from R2: pack and oversize-object bytes are deleted
  *   {@link GC_DELETE_DELAY_MS} after the rows that referenced them, and
- *   only after re-checking that no row references them again. A push that
- *   writes an oversize object's key again (it is the oid's) is fenced
- *   against that delete in the isolate.
+ *   only after re-checking that no row references them again. Every write
+ *   of an oversize object has a key of its own, so a later copy is never
+ *   under a key queued for an earlier one.
  * - *Forks* copy their parent's rows, and the copies point at the parent's
  *   R2 bytes. While a repository has forks, the R2 keys its GC frees stay
  *   queued (rows are still deleted: the fork has its own copies), and are
@@ -98,13 +98,14 @@ import { StoreError } from "../Protocol/Store.ts";
 import {
   incomingPrefix,
   objectsPrefix,
+  oidOfObjectKey,
   packKey,
   packIdOfKey,
   packKeyOf,
   packsPrefix,
   WIRE_PACK_PREFIX,
 } from "../Store/Keys.ts";
-import { claimKeysForDelete, LIVE_OBJECTS, releaseKeysForDelete } from "../Store/ObjectStore.ts";
+import { LIVE_OBJECTS } from "../Store/ObjectStore.ts";
 import type { SqlClient } from "../Store/Sql.ts";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1001,17 +1002,21 @@ const reconcile = (
       (blob) => !queued.has(blob.key) && old(blob.uploaded),
     );
     for (let at = 0; at < objects.length; at += 100) {
-      const part = objects.slice(at, at + 100);
-      const oids = part.map((blob) => blob.key.slice(blob.key.lastIndexOf("/") + 1));
-      const present = new Set(
-        (yield* sql.all<{ oid: string }>(
-          `SELECT oid FROM objects WHERE oid IN (${oids.map(() => "?").join(", ")})`,
-          ...oids,
-        )).map((row) => row.oid),
+      const slice = objects.slice(at, at + 100).flatMap((blob) => {
+        const oid = oidOfObjectKey(blob.key);
+        return oid === undefined ? [] : [{ blob, oid }];
+      });
+      if (slice.length === 0) continue;
+      // A key is used when a row names it (each write of an object has a
+      // key of its own, so another copy's row does not keep it).
+      const used = new Set(
+        (yield* sql.all<{ r2_key: string | null }>(
+          `SELECT r2_key FROM objects WHERE oid IN (${slice.map(() => "?").join(", ")})`,
+          ...slice.map((entry) => entry.oid),
+        )).map((row) => row.r2_key),
       );
-      part.forEach((blob, index) => {
-        const oid = oids[index]!;
-        if (present.has(oid)) return;
+      slice.forEach(({ blob, oid }) => {
+        if (used.has(blob.key)) return;
         pending.push({ key: blob.key, after: now, size: blob.size, ref: { kind: "object", oid } });
         state.stats.orphanBlobs += 1;
         state.stats.r2BytesFreed += blob.size;
@@ -1039,11 +1044,9 @@ export const flushPendingDeletes = (
     if ((yield* options.forkCount) > 0) return { kept: [...pending], deleted: 0, bytes: 0 };
     const packIds = due.flatMap((entry) => (entry.ref.kind === "pack" ? [entry.ref.packId] : []));
     const oids = due.flatMap((entry) => (entry.ref.kind === "object" ? [entry.ref.oid] : []));
-    // The row check and the claim are one synchronous step: a push that
-    // writes one of these keys again (an oversize object's key is its oid's)
-    // either inserted its row first (the key is kept) or waits for the
-    // delete to finish before it writes (ObjectStore.ts `withKeyWrite`).
-    const claimed = yield* options.sql.transactionSync((raw) => {
+    // The row check is one synchronous step. Pack keys are written only by
+    // this repository's alarm jobs, which never run during a flush.
+    const deletable = yield* options.sql.transactionSync((raw) => {
       const stillPacks = new Set<string>();
       for (let at = 0; at < packIds.length; at += 100) {
         const part = packIds.slice(at, at + 100);
@@ -1055,43 +1058,35 @@ export const flushPendingDeletes = (
           .toArray())
           stillPacks.add(row.pack_id);
       }
-      const stillObjects = new Set<string>();
+      // An object's key is kept while a row names it. Every write has a key
+      // of its own (Keys.ts `objectWriteKey`), so no later write can reuse a
+      // key queued here; a row of the older oid-only form still names it.
+      const stillKeys = new Set<string>();
       for (let at = 0; at < oids.length; at += 100) {
         const part = oids.slice(at, at + 100);
         for (const row of raw
-          .exec<{ oid: string }>(
-            `SELECT oid FROM objects WHERE oid IN (${part.map(() => "?").join(", ")})`,
+          .exec<{ r2_key: string | null }>(
+            `SELECT r2_key FROM objects WHERE oid IN (${part.map(() => "?").join(", ")})`,
             ...part,
           )
           .toArray())
-          stillObjects.add(row.oid);
+          if (row.r2_key !== null) stillKeys.add(row.r2_key);
       }
-      const unreferenced = due.filter((entry) =>
+      return due.filter((entry) =>
         entry.ref.kind === "pack"
           ? !stillPacks.has(entry.ref.packId)
           : entry.ref.kind === "object"
-            ? !stillObjects.has(entry.ref.oid)
+            ? !stillKeys.has(entry.key)
             : true,
       );
-      const keys = new Set(claimKeysForDelete(unreferenced.map((entry) => entry.key)));
-      return {
-        deletable: unreferenced.filter((entry) => keys.has(entry.key)),
-        // Being written right now: decided again at the next flush.
-        busy: unreferenced.filter((entry) => !keys.has(entry.key)),
-      };
     });
-    const { deletable } = claimed;
-    yield* Effect.gen(function* () {
-      for (let at = 0; at < deletable.length; at += 1000) {
-        yield* runR2("gc delete")(
-          options.blobs.delete(deletable.slice(at, at + 1000).map((entry) => entry.key)),
-        );
-      }
-    }).pipe(
-      Effect.ensuring(Effect.sync(() => releaseKeysForDelete(deletable.map((entry) => entry.key)))),
-    );
+    for (let at = 0; at < deletable.length; at += 1000) {
+      yield* runR2("gc delete")(
+        options.blobs.delete(deletable.slice(at, at + 1000).map((entry) => entry.key)),
+      );
+    }
     return {
-      kept: [...kept, ...claimed.busy],
+      kept,
       deleted: deletable.length,
       bytes: deletable.reduce((sum, entry) => sum + entry.size, 0),
     };

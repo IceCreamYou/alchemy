@@ -797,7 +797,7 @@ describe.skipIf(!gitAvailable)("garbage collection", () => {
     }
   });
 
-  it("fences a push writing an oversize object's key again against its queued delete", async () => {
+  it("does not let the queued delete of an earlier copy remove an oversize object written again", async () => {
     const s = await setup();
     try {
       const content = randomBytes(1_500_000);
@@ -811,34 +811,24 @@ describe.skipIf(!gitAvailable)("garbage collection", () => {
       const pending: Array<PendingDelete> = [
         { key, after: s.clock.now - 1, size: zdata.length, ref: { kind: "object", oid } },
       ];
-      let release!: () => void;
-      let started!: () => void;
-      const gate = new Promise<void>((resolve) => (release = resolve));
-      const putStarted = new Promise<void>((resolve) => (started = resolve));
-      const gated: BlobStoreShape = {
-        ...s.blobs.blobs,
-        put: (k, input, options) =>
-          Effect.gen(function* () {
-            yield* s.blobs.blobs.put(k, input, options);
-            started();
-            yield* Effect.promise(() => gate);
-          }),
-      };
-      const store = makeObjectStore({ sql: s.sql, blobs: gated, repoId: "repo1" });
-      const staging = run(
-        store.insertStagedBatch("p", [
+      // The push writes a key of its own, so the queued delete (whenever it lands, even after
+      // a restart) cannot remove the new copy.
+      await run(
+        s.store.insertStagedBatch("p", [
           { oid: oid as never, type: 3 as never, size: content.length, zdata },
         ]),
       );
-      await putStarted;
-      const flushed = await run(flushPendingDeletes(s.options, pending));
-      expect(flushed.deleted).toBe(0);
-      expect(flushed.kept.length).toBe(1);
-      release();
-      await staging;
-      expect(s.blobs.store.has(key)).toBe(true);
-      // At the next flush the row protects it.
-      expect((await run(flushPendingDeletes(s.options, flushed.kept))).deleted).toBe(0);
+      const [row] = await run(
+        s.sql.all<{ r2_key: string }>(`SELECT r2_key FROM objects WHERE oid = ?`, oid),
+      );
+      expect(row!.r2_key).not.toBe(key);
+      expect((await run(flushPendingDeletes(s.options, pending))).deleted).toBe(1);
+      expect(s.blobs.store.has(key)).toBe(false);
+      expect(s.blobs.store.has(row!.r2_key)).toBe(true);
+      // A row of the older oid-only form keeps its key.
+      await run(s.sql.run(`UPDATE objects SET r2_key = ? WHERE oid = ?`, key, oid));
+      await run(s.blobs.blobs.put(key, zdata));
+      expect((await run(flushPendingDeletes(s.options, pending))).deleted).toBe(0);
       expect(s.blobs.store.has(key)).toBe(true);
     } finally {
       s.cleanup();

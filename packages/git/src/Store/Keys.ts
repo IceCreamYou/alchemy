@@ -8,7 +8,7 @@
  * change once written.
  *
  * ```
- * {repoId}/objects/{oid}            oversize loose objects, zlib(content)
+ * {repoId}/objects/{oid}.{nonce}    oversize loose objects, zlib(content) (a key per write)
  * {repoId}/packs/pack-{sha1}.pack   v1.1 compaction output
  * {repoId}/incoming/{pushId}.pack   v1.x streaming-push tee (reserved)
  * {repoId}/lfs/{sha256}             LFS objects (reserved)
@@ -26,6 +26,25 @@
  * to what an `objects.location = 'row'` row would hold in `zdata`.
  */
 export const objectKey = (repoId: string, oid: string): string => `${repoId}/objects/${oid}`;
+
+/**
+ * R2 key for one write of an oversize loose object:
+ * `{repoId}/objects/{oid}.{nonce}`. A key per write, never reused: GC
+ * deletes an earlier copy's key an hour after its row, and that delete
+ * must not land on a later copy. Rows name their key (`r2_key`); keys of
+ * the older form ({@link objectKey}) stay readable.
+ */
+export const objectWriteKey = (repoId: string, oid: string): string => {
+  const nonce = new Uint8Array(8);
+  crypto.getRandomValues(nonce);
+  return `${objectKey(repoId, oid)}.${Array.from(nonce, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+};
+
+/** The oid an oversize object's key names (either form), or `undefined`. */
+export const oidOfObjectKey = (key: string): string | undefined => {
+  const name = key.slice(key.lastIndexOf("/") + 1);
+  return /^[0-9a-f]{40}(\.[0-9a-f]+)?$/.test(name) ? name.slice(0, 40) : undefined;
+};
 
 /**
  * R2 key for a compacted pack (v1.1): `{repoId}/packs/pack-{sha1}.pack`.
