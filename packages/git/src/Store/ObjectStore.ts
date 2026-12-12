@@ -176,6 +176,34 @@ export const freshenSync = (raw: cf.SqlStorage, oids: ReadonlyArray<string>): vo
 };
 
 /**
+ * Freshens the objects a push's staged batch duplicates ({@link freshenSync}),
+ * except those a GC sweep in progress may have partly deleted
+ * ({@link doomedSync}): marking one would keep it, and a later push or ref
+ * write could rely on it, without what the sweep already took from under
+ * it. The push adopts those rows instead (as it adopts a crashed push's),
+ * which takes them out of the sweep: they become live again only if the
+ * push commits, after its connectivity check has checked everything they
+ * point at, and go with the push if it aborts.
+ */
+export const freshenStagedSync = (
+  raw: cf.SqlStorage,
+  oids: ReadonlyArray<string>,
+  pushId: string,
+): void => {
+  const doomed = doomedSync(raw, oids);
+  if (doomed.size > 0) {
+    const adopted = Array.from(doomed);
+    for (let at = 0; at < adopted.length; at += 99) {
+      const part = adopted.slice(at, at + 99);
+      const list = part.map(() => "?").join(", ");
+      raw.exec(`UPDATE objects SET staged_push = ? WHERE oid IN (${list})`, pushId, ...part);
+      raw.exec(`DELETE FROM gc_candidates WHERE oid IN (${list})`, ...part);
+    }
+  }
+  freshenSync(raw, doomed.size === 0 ? oids : oids.filter((oid) => !doomed.has(oid)));
+};
+
+/**
  * Oids of `oids` that a GC sweep in progress may have partly deleted: due
  * candidates (first seen unreachable at or before the sweep's cutoff) that
  * nothing marked or kept. Some of what they reach may be gone already, so
@@ -612,7 +640,7 @@ export const makeObjectStore = (options: ObjectStoreOptions): ObjectStore => {
     // either deleted the row first (it is inserted again below) or keeps
     // it for this push (Jobs/Gc.ts).
     const existing = yield* sql.transactionSync((raw) => {
-      freshenSync(raw, [object.oid]);
+      freshenStagedSync(raw, [object.oid], pushId);
       return raw
         .exec<{ staged_push: string | null }>(
           `SELECT staged_push FROM objects WHERE oid = ?`,
@@ -959,9 +987,10 @@ export const makeObjectStore = (options: ObjectStoreOptions): ObjectStore => {
         const sorted = [...promoted].sort((a, b) => (a.oid < b.oid ? -1 : a.oid > b.oid ? 1 : 0));
         const written = yield* sql.transactionSync((raw) => {
           // A row these duplicate is kept by GC from here on (Jobs/Gc.ts).
-          freshenSync(
+          freshenStagedSync(
             raw,
             sorted.map((object) => object.oid),
+            pushId,
           );
           let changed = 0;
           for (let at = 0; at < sorted.length; at += 14) {
@@ -1019,9 +1048,10 @@ export const makeObjectStore = (options: ObjectStoreOptions): ObjectStore => {
       // staging was the largest slice of a push's ingest (7 s of 30 s).
       const written = yield* sql.transactionSync((raw) => {
         // A row these duplicate is kept by GC from here on (Jobs/Gc.ts).
-        freshenSync(
+        freshenStagedSync(
           raw,
           rows.map((row) => row.oid),
+          pushId,
         );
         let changed = 0;
         for (let at = 0; at < rows.length; at += STAGE_INSERT_ROWS) {

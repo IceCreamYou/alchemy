@@ -2121,15 +2121,17 @@ yield between batches so pushes and fetches interleave):
    keeps recent objects' closures. A candidate taken off the list by a
    push, or one a REST write made reachable between runs, comes back with
    a new first-seen time while what it reaches keeps an older one; without
-   this, a later run deleted the closure under a kept object.
+   this, a later run deleted the closure under a kept object. A candidate
+   is due when it was first seen unreachable at least the grace period ago
+   and before the oldest push then staging (younger than the staging GC's
+   day) started.
 4. **Barrier**: waits until no push that started before the candidate
    list was complete is still staging (pushes older than 30 minutes are
    treated as crashed; the staging GC reaps them).
-5. **Sweep**: deletes, 256 at a time, candidates first seen unreachable
-   at least the grace period ago (default 14 days, as `git gc` prunes),
-   before the oldest push still staging started, and still unmarked and
-   not kept — the row, and for a commit its graph rows. Oversize R2
-   objects of the repository's own prefix are queued for deletion.
+5. **Sweep**: deletes, 256 at a time, the due candidates (the grace
+   period defaults to 14 days, as `git gc` prunes) still unmarked and not
+   kept — the row, and for a commit its graph rows. Oversize R2 objects of
+   the repository's own prefix are queued for deletion.
 6. **Repack**: every pack whose live entries leave at least 1 MiB and
    10% dead is rewritten with only the entries rows point at: ranged
    reads of the old pack, 8 MiB at a time, streamed into the new one with
@@ -2185,15 +2187,22 @@ and the freshened object is queued so the run marks what it reaches
 before deleting more. Once a sweep has started (`gc_sweep_cutoff` in
 `config`), a due candidate may be partly deleted: the connectivity check
 reports it missing and `updateRef` refuses it, rather than make it
-reachable without its closure. The ref transaction re-checks the push's
+reachable without its closure; a push whose pack carries one adopts the
+row as its own staged row (as it adopts a crashed push's), so the row is
+live again only if that push commits, after its connectivity check has
+checked what the object points at, and goes with the push if it aborts.
+Freshening it instead kept it, marked, without what the sweep had
+already deleted under it, for a later push or ref write to rely on. The
+ref transaction re-checks the push's
 referenced objects when a sweep deleted anything since its connectivity
 check, and `updateRef` checks its target inside its transaction. A push
 can also have deduplicated against an object before the object (again)
-became a candidate, with nothing taking it off the list later: the sweep
-deletes only candidates first seen before the oldest push still staging
-started (a crashed push holds this until the staging GC reaps it, a
-day), and the barrier waits for recent pushes so their tips are caught
-up in the same run.
+became a candidate, with nothing taking it off the list later: what was
+first seen since the oldest push staging when the protect phase starts
+began is not due, and keeps its closure (a push staging for over a day
+has crashed and is ignored). A bound applied at sweep time instead kept
+such an object but deleted what it reaches. The barrier waits for recent
+pushes so their tips are caught up in the same run.
 
 **Forks** copy their parent's rows. An oversize object's row already
 named the parent's key; a pack row named its pack by id, which resolved

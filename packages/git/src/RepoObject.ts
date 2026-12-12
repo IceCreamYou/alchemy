@@ -3876,6 +3876,14 @@ export const GitRepoLive = GitRepo.make(
         );
         yield* sql.run(`DELETE FROM pushes WHERE state = 'committed'`);
         const cutoff = (yield* Clock.currentTimeMillis) - STAGING_TTL_MS;
+        // Graph rows of commits a push adopted from a GC sweep go with them.
+        for (const table of ["commit_parents", "commits"])
+          yield* sql.run(
+            `DELETE FROM ${table} WHERE oid IN
+               (SELECT oid FROM objects WHERE type = 1 AND staged_push IN
+                 (SELECT push_id FROM pushes WHERE state = 'staging' AND started_at < ?))`,
+            cutoff,
+          );
         yield* sql.run(
           `DELETE FROM objects WHERE staged_push IN
              (SELECT push_id FROM pushes WHERE state = 'staging' AND started_at < ?)`,
@@ -4159,10 +4167,10 @@ export const GitRepoLive = GitRepo.make(
         Effect.gen(function* () {
           const now = Date.now();
           // Objects still unreachable but not yet past the grace period: the
-          // run that can delete them is due when the oldest of them is. Due
-          // ones this run kept (reached from recent ones, or newer than a
-          // push still staging) are tried again no sooner than the minimum
-          // spacing, not in a loop.
+          // run that can delete them is due when the oldest of them is. Ones
+          // this run kept past their grace period (reached from recent ones,
+          // or newer than a push then staging) are tried again no sooner
+          // than the minimum spacing, not in a loop.
           const cutoff = state.cutoff ?? now - state.graceMs;
           const left = yield* sql.first<{ recent: number | null; due: number }>(
             `SELECT MIN(CASE WHEN first_seen > ? THEN first_seen END) AS recent,
@@ -4171,8 +4179,9 @@ export const GitRepoLive = GitRepo.make(
             cutoff,
             cutoff,
           );
+          const recentDue = left?.recent == null ? Infinity : left.recent + state.graceMs;
           const followUp = Math.min(
-            left?.recent == null ? Infinity : left.recent + state.graceMs,
+            recentDue > now ? recentDue : now + GC_MIN_SPACING_MS,
             (left?.due ?? 0) > 0 ? now + GC_MIN_SPACING_MS : Infinity,
           );
           const next: GcNext =
@@ -4737,6 +4746,13 @@ export const GitRepoLive = GitRepo.make(
               .exec<{ state: string }>(`SELECT state FROM pushes WHERE push_id = ?`, pushId)
               .toArray()[0];
             if (push?.state === "committed") return false;
+            // A commit the push adopted from a GC sweep (ObjectStore.ts
+            // `freshenStagedSync`) still has its graph rows: they go with it.
+            for (const table of ["commit_parents", "commits"])
+              raw.exec(
+                `DELETE FROM ${table} WHERE oid IN (SELECT oid FROM objects WHERE staged_push = ? AND type = 1)`,
+                pushId,
+              );
             raw.exec(`DELETE FROM objects WHERE staged_push = ?`, pushId);
             raw.exec(`DELETE FROM pushes WHERE push_id = ? AND state = 'staging'`, pushId);
             // Another concurrent push may have adopted staged rows. Retain any

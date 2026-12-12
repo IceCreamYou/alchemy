@@ -22,14 +22,14 @@ import * as Stream from "effect/Stream";
  *    `gc_candidates` with the time it was first seen unreachable. An object
  *    already a candidate keeps its time; a marked one is dropped.
  * 3. **protect** — walks from every candidate not yet due (first seen
- *    unreachable less than the grace period ago) into `gc_keep`: what a
- *    recent object reaches is kept as long as it is, whatever its own
- *    first-seen time (git keeps recent objects' closures the same way).
+ *    unreachable less than the grace period ago, or since the oldest push
+ *    still staging started) into `gc_keep`: what a recent object reaches is
+ *    kept as long as it is, whatever its own first-seen time (git keeps
+ *    recent objects' closures the same way).
  * 4. **barrier** — waits for every push that started before the candidate
  *    list was complete to commit or abort (see "races" below).
- * 5. **sweep** — deletes, in synchronous batches, candidates first seen
- *    unreachable at least the grace period ago (and before the oldest push
- *    still staging started), still not marked and not kept.
+ * 5. **sweep** — deletes, in synchronous batches, the due candidates
+ *    still not marked and not kept.
  * 6. **repack** — rewrites each pack that the sweep left with dead bytes,
  *    streaming only the live entries into a new pack; the old one is
  *    deleted later.
@@ -63,14 +63,15 @@ import * as Stream from "effect/Stream";
  *   with the object); a push that relied on it first keeps it, and
  *   everything it reaches, out of this run's sweep (the freshened object is
  *   queued for marking). One the sweep in progress may already have partly
- *   deleted ({@link GC_SWEEP_CUTOFF_KEY}) is reported missing instead, and
- *   a REST ref write refuses it.
+ *   deleted ({@link GC_SWEEP_CUTOFF_KEY}) is reported missing instead, a
+ *   REST ref write refuses it, and a push whose pack carries it adopts the
+ *   row rather than keep it (ObjectStore.ts `freshenStagedSync`).
  * - *A push started before an object (again) became a candidate* could
  *   have deduplicated against it with nothing taking it off the list later:
- *   only candidates first seen before the oldest push still staging started
- *   are deleted (a crashed push holds that until the staging GC reaps it),
- *   and the barrier waits for such pushes so the sweep can catch up their
- *   tips.
+ *   candidates first seen since the oldest push staging when the protect
+ *   phase starts began are not due, and keep their closures (a push staging
+ *   for over {@link GC_STAGING_TTL_MS} has crashed), and the barrier waits
+ *   for such pushes so the sweep can catch up their tips.
  * - *A fetch or bundle cut planned before an object was deleted* still
  *   reads from R2: pack and oversize-object bytes are deleted
  *   {@link GC_DELETE_DELAY_MS} after the rows that referenced them, and
@@ -144,6 +145,11 @@ export const GC_REPACK_MIN_DEAD_FRACTION = 0.1;
 export const GC_REWRITE_WINDOW = 8 * 1024 * 1024;
 /** Rows loaded per page while rewriting a pack. */
 export const GC_REWRITE_PAGE = 2_000;
+/**
+ * A push staging for longer than this has crashed: the staging GC reaps it
+ * (RepoObject `STAGING_TTL_MS`), so it no longer holds candidates back.
+ */
+export const GC_STAGING_TTL_MS = 24 * 60 * 60 * 1000;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // State
@@ -202,8 +208,9 @@ export interface GcRunState {
   candidatesAt?: number;
   /**
    * Candidates first seen unreachable at or before this time are due (set
-   * when the protect phase starts: `now - graceMs`). Later ones, and
-   * everything they reach, are kept this run.
+   * when the protect phase starts: `now - graceMs`, and before the oldest
+   * push then staging started). Later ones, and everything they reach, are
+   * kept this run.
    */
   cutoff?: number;
   /** Keyset cursor of the candidate scan. */
@@ -680,27 +687,18 @@ const sweepBatch = (
       GC_SWEEP_CUTOFF_KEY,
       String(cutoff),
     );
-    // A push still staging may have deduplicated against an object before
-    // it (again) became a candidate, without a later freshening to take it
-    // back off the list: only candidates first seen before the oldest such
-    // push started are due. A crashed push holds this until the staging GC
-    // reaps it.
-    const staging = raw
-      .exec<{ at: number | null }>(
-        `SELECT MIN(started_at) AS at FROM pushes WHERE state = 'staging'`,
-      )
-      .toArray()[0]?.at;
+    // The cutoff already leaves out what a push staging when the protect
+    // phase started may rely on (the protect phase in `stepGc`).
     const victims = raw
       .exec<Victim>(
         `SELECT o.oid, o.type, o.location, o.zsize, o.r2_key, o.pack_id
            FROM gc_candidates c JOIN objects o ON o.oid = c.oid
-          WHERE c.first_seen <= ? AND c.first_seen < ?
+          WHERE c.first_seen <= ?
             AND ${LIVE_OBJECTS.replaceAll("staged_push", "o.staged_push")}
             AND NOT EXISTS (SELECT 1 FROM gc_mark m WHERE m.oid = c.oid)
             AND NOT EXISTS (SELECT 1 FROM gc_keep k WHERE k.oid = c.oid)
           LIMIT ?`,
         cutoff,
-        staging ?? Number.MAX_SAFE_INTEGER,
         GC_SWEEP_BATCH,
       )
       .toArray();
@@ -1162,9 +1160,27 @@ export const stepGc = (
             // push, or one a REST write made reachable between runs, gets a
             // new first-seen time while what it points at keeps an older
             // one, and must not lose its closure before it is due itself.
-            const cutoff = state.candidatesAt - state.graceMs;
-            state.cutoff = cutoff;
+            const candidatesAt = state.candidatesAt;
             yield* options.sql.transactionSync((raw) => {
+              // A push still staging may have deduplicated against an
+              // object before it (again) became a candidate, with no later
+              // freshening to take it off the list: what was first seen
+              // since the oldest such push started is not due, and keeps
+              // its closure like any recent candidate. (A sweep-time bound
+              // kept such an object but not what it reaches, which a later
+              // push or ref write could then rely on.) A push staging for
+              // longer than the staging TTL has crashed.
+              const staging = raw
+                .exec<{ at: number | null }>(
+                  `SELECT MIN(started_at) AS at FROM pushes WHERE state = 'staging' AND started_at > ?`,
+                  candidatesAt - GC_STAGING_TTL_MS,
+                )
+                .toArray()[0]?.at;
+              const cutoff = Math.min(
+                candidatesAt - state.graceMs,
+                staging == null ? Infinity : staging - 1,
+              );
+              state.cutoff = cutoff;
               raw.exec(
                 `INSERT OR IGNORE INTO gc_queue (oid)
                    SELECT oid FROM gc_candidates WHERE first_seen > ?`,

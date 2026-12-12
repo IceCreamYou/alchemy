@@ -698,6 +698,105 @@ describe.skipIf(!gitAvailable)("garbage collection", () => {
     }
   });
 
+  it("does not let a push rescue an object the sweep is partly through deleting", async () => {
+    const s = await setup();
+    try {
+      const featureTip = git(s.repo, "rev-parse", "feature");
+      const featureTree = git(s.repo, "rev-parse", "feature^{tree}");
+      git(s.repo, "branch", "-q", "-D", "feature");
+      git(s.repo, "tag", "-d", "v-feature");
+      const keep = reachable(s.repo, await run(setRefs(s.sql, s.repo)));
+      const child = git(s.repo, "ls-tree", featureTip)
+        .split("\n")
+        .map((line) => line.split(/\s+/)[2]!)
+        .find((oid) => !keep.has(oid))!;
+      await gcRun(s, HOUR);
+      s.clock.now += 2 * HOUR;
+      const byOid = new Map(s.all.map((object) => [object.oid, object]));
+      await gcRun(s, HOUR, [], {
+        phase: "sweep",
+        then: async () => {
+          // An earlier sweep batch deleted a blob under the feature tip's tree, not yet the tree.
+          await run(
+            s.sql.run(
+              `INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)`,
+              GC_SWEEP_CUTOFF_KEY,
+              String(s.clock.now - HOUR),
+            ),
+          );
+          await run(s.sql.run(`DELETE FROM objects WHERE oid = ?`, child));
+          await run(s.sql.run(`DELETE FROM gc_candidates WHERE oid = ?`, child));
+          // A push carries the tip and its tree (the existing rows are reused), then aborts.
+          await run(
+            s.sql.run(
+              `INSERT INTO pushes (push_id, started_at, state) VALUES ('p', ?, 'staging')`,
+              s.clock.now,
+            ),
+          );
+          await run(
+            s.store.insertStagedBatch(
+              "p",
+              [featureTip, featureTree].map((oid) => {
+                const object = byOid.get(oid)!;
+                return {
+                  oid: oid as never,
+                  type: object.type as never,
+                  size: object.content.length,
+                  zdata: new Uint8Array(deflateSync(object.content)),
+                };
+              }),
+            ),
+          );
+          await run(s.sql.run(`DELETE FROM objects WHERE staged_push = 'p'`));
+          await run(s.sql.run(`DELETE FROM pushes WHERE push_id = 'p'`));
+        },
+      });
+      // Whatever survives may be made reachable by a later push or ref write: the tip is
+      // either missing or whole.
+      const missing = await run(s.store.missingObjects([featureTip as never], "q"));
+      if (missing.length === 0) await s.assertIntact([featureTip]);
+    } finally {
+      s.cleanup();
+    }
+  });
+
+  it("keeps what a due candidate a push still staging holds reaches", async () => {
+    const s = await setup();
+    try {
+      const featureTip = git(s.repo, "rev-parse", "feature");
+      git(s.repo, "branch", "-q", "-D", "feature");
+      git(s.repo, "tag", "-d", "v-feature");
+      await run(setRefs(s.sql, s.repo));
+      const start = s.clock.now;
+      await gcRun(s, HOUR);
+      // A REST write points at the old tip and is undone: the tip leaves the candidate list.
+      s.clock.now = start + HOUR / 6;
+      expect(await run(s.store.missingObjects([featureTip as never], "r"))).toEqual([]);
+      // A push starts and crashes (its row stays until the staging GC reaps it, a day later).
+      s.clock.now = start + HOUR / 3;
+      await run(
+        s.sql.run(
+          `INSERT INTO pushes (push_id, started_at, state) VALUES ('crashed', ?, 'staging')`,
+          s.clock.now,
+        ),
+      );
+      s.clock.now = start + HOUR / 2;
+      await gcRun(s, HOUR);
+      s.clock.now = start + 2 * HOUR;
+      await gcRun(s, HOUR);
+      // A push or ref write could rely on the tip now: it must be whole.
+      expect((await s.presentOids()).has(featureTip)).toBe(true);
+      await s.assertIntact([featureTip]);
+      // Once the push is reaped, the next run deletes it all.
+      await run(s.sql.run(`DELETE FROM pushes WHERE push_id = 'crashed'`));
+      s.clock.now += 2 * HOUR;
+      await gcRun(s, HOUR);
+      expect((await s.presentOids()).has(featureTip)).toBe(false);
+    } finally {
+      s.cleanup();
+    }
+  });
+
   it("fences a push writing an oversize object's key again against its queued delete", async () => {
     const s = await setup();
     try {
