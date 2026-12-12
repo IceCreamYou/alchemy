@@ -2158,9 +2158,10 @@ yield between batches so pushes and fetches interleave):
    crash between a pack's write and its row flip, an aborted push's
    spill). Never `lfs/` or `bundles/`.
 8. **Finish**: candidates found reachable again are dropped, the mark
-   tables are emptied, and the next run is scheduled: a follow-up when
-   the oldest candidate not yet due becomes due (6 hours out when only
-   kept due ones remain), else a week out.
+   tables are emptied, and the summary records when a follow-up could
+   delete what was kept back (`nextAt`: when the oldest candidate not yet
+   due becomes due, 6 hours out when only kept due ones remain, null when
+   nothing was kept).
    A run that deleted anything re-cuts the clone bundle if it covers refs
    that are gone.
 
@@ -2234,13 +2235,16 @@ its parent's holds, gets the parent's key (`backfillForkPackKeys`). Forks
 of forks are not counted by the root: a grandchild's rows name the
 root's keys, and once the middle fork is purged nothing pins them.
 
-**Triggers.** A weekly run per repository (armed by its first push), a
-run an hour after a push deletes a ref or moves one to a commit that does
-not build on it (and after REST ref writes and deletions), no sooner than
-6 hours after the previous run, and `startGc` (REST `POST
-/repos/:owner/:repo/gc`, with `graceMs`); `readGcStatus` (`GET .../gc`)
-reports the run in progress, the last one, the next, and the R2 bytes
-queued for deletion.
+**Triggers.** A run starts only through `startGc` (REST `POST
+/repos/:owner/:repo/gc`, with `graceMs`, a `Maintain` operation for the
+host's operators); the engine never schedules one itself. A host with many
+repositories decides which to collect and when, so it can bound the work
+across them (GitApprove runs a central batch that picks repositories with
+ref deletions and rewrites since their last run, follow-ups whose `nextAt`
+has passed, and a slow round-robin). The alarm still advances a run in
+progress and deletes queued R2 keys. `readGcStatus` (`GET .../gc`) reports
+the run in progress, the last one (with `nextAt`), a requested run not
+started yet, and the R2 bytes queued for deletion.
 
 Measured on a throwaway deployment (GitApprove's remote with this
 patch), plain git from a laptop: a repository holding a 406-commit

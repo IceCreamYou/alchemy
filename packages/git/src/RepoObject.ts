@@ -75,10 +75,8 @@ import {
   beginGcRun,
   flushPendingDeletes,
   pendingPackDeletes,
-  GC_AFTER_ORPHAN_DELAY_MS,
   GC_DEFAULT_GRACE_MS,
   GC_DELETE_DELAY_MS,
-  GC_INTERVAL_MS,
   GC_MIN_SPACING_MS,
   GC_SLICE_MS,
   stepGc,
@@ -459,7 +457,7 @@ export interface GcRunData {
 export interface GcStatusData {
   readonly running: GcRunData | null;
   readonly last: GcRunSummary | null;
-  /** The next run (scheduled, a follow-up, or one a ref deletion asked for). */
+  /** A run `startGc` asked for that has not started yet. */
   readonly next: { readonly at: number; readonly graceMs: number; readonly reason: string } | null;
   /** R2 bytes freed but not yet deleted (in-flight reads, or the repository has forks). */
   readonly pendingDelete: { readonly keys: number; readonly bytes: number };
@@ -4042,33 +4040,6 @@ export const GitRepoLive = GitRepo.make(
           yield* setConfig("gc_next", JSON.stringify(next));
           yield* armGcJob(next.at);
         });
-      /** Every repository is collected at least every {@link GC_INTERVAL_MS}. */
-      let gcScheduled = false;
-      const ensureGcScheduled = Effect.gen(function* () {
-        if (gcScheduled) return;
-        if ((yield* readJson<GcNext>("gc_next")) === undefined) {
-          yield* requestGcAt({
-            at: Date.now() + GC_INTERVAL_MS,
-            graceMs: GC_DEFAULT_GRACE_MS,
-            reason: "scheduled",
-          });
-        }
-        gcScheduled = true;
-      });
-      /**
-       * A ref was deleted or moved to a commit that does not descend from
-       * it: history may have been orphaned. Brings the next run forward
-       * (an hour out, and no sooner than {@link GC_MIN_SPACING_MS} after the
-       * last one).
-       */
-      const requestGcSoon = Effect.gen(function* () {
-        const last = yield* readJson<GcRunSummary>("gc_last");
-        const at = Math.max(
-          Date.now() + GC_AFTER_ORPHAN_DELAY_MS,
-          (last?.finishedAt ?? 0) + GC_MIN_SPACING_MS,
-        );
-        yield* requestGcAt({ at, graceMs: GC_DEFAULT_GRACE_MS, reason: "refs removed" });
-      });
       const gcStatus = Effect.gen(function* () {
         const state = yield* readJson<GcRunState>("gc_state");
         const pending = yield* readGcPending;
@@ -4165,7 +4136,11 @@ export const GitRepoLive = GitRepo.make(
           yield* upsertJob("prune", String(nextDue));
           yield* armAlarmAt(nextDue);
         });
-      /** Records a finished run and schedules the next one. */
+      /**
+       * Records a finished run. Runs start only through `startGc`: the host
+       * decides when (DESIGN §22.22 "Triggers"); `nextAt` tells it when a run
+       * could delete what this one deferred.
+       */
       const finishGcRun = (state: GcRunState) =>
         Effect.gen(function* () {
           const now = Date.now();
@@ -4187,15 +4162,6 @@ export const GitRepoLive = GitRepo.make(
             recentDue > now ? recentDue : now + GC_MIN_SPACING_MS,
             (left?.due ?? 0) > 0 ? now + GC_MIN_SPACING_MS : Infinity,
           );
-          const next: GcNext =
-            followUp < now + GC_INTERVAL_MS
-              ? {
-                  at: Math.max(followUp, now + 60_000),
-                  graceMs: state.graceMs,
-                  reason: "follow-up",
-                }
-              : { at: now + GC_INTERVAL_MS, graceMs: GC_DEFAULT_GRACE_MS, reason: "scheduled" };
-          yield* requestGcAt(next, { replace: true });
           const summary: GcRunSummary = {
             runId: state.runId,
             reason: state.reason,
@@ -4203,7 +4169,7 @@ export const GitRepoLive = GitRepo.make(
             finishedAt: now,
             graceMs: state.graceMs,
             stats: state.stats,
-            nextAt: next.at,
+            nextAt: followUp === Infinity ? null : followUp,
           };
           yield* setConfig("gc_last", JSON.stringify(summary));
           yield* setConfig("gc_state", "");
@@ -4649,7 +4615,7 @@ export const GitRepoLive = GitRepo.make(
           if (!exists) {
             return yield* ObjectNotFound.make({ oid: input.newOid });
           }
-          const replaced = yield* sql.transactionSync<string | null, RefConflict | ObjectNotFound>(
+          yield* sql.transactionSync<string | null, RefConflict | ObjectNotFound>(
             (raw, rollback) => {
               // Again inside the transaction: a GC sweep may have deleted the
               // object since the check above, or be deleting what it reaches
@@ -4687,9 +4653,6 @@ export const GitRepoLive = GitRepo.make(
             },
           );
           yield* writeHeadSnapshot;
-          if (replaced !== null && replaced !== input.newOid) {
-            yield* state.waitUntil(requestGcSoon.pipe(Effect.ignore));
-          }
           return { name: input.name, oid: input.newOid } satisfies RefData;
         }),
 
@@ -4717,7 +4680,6 @@ export const GitRepoLive = GitRepo.make(
             raw.exec(`DELETE FROM refs WHERE name = ?`, input.name);
           });
           yield* writeHeadSnapshot;
-          yield* state.waitUntil(requestGcSoon.pipe(Effect.ignore));
         }),
 
         beginPush: Effect.fn(function* (_input: BeginPushInput) {
@@ -4836,17 +4798,6 @@ export const GitRepoLive = GitRepo.make(
             graph,
             recheck: { oids: Array.from(referenced), sweeps },
           });
-          // A deleted ref, or one moved to a commit that does not build on
-          // it, may have orphaned history: collect it soon (DESIGN §22.22).
-          const parents = new Set<string>(input.referencedParents);
-          for (const commit of input.commits)
-            for (const parent of commit.parents) parents.add(parent);
-          const orphaning = input.commands.some(
-            (cmd) =>
-              cmd.oldOid !== ZERO_OID &&
-              (cmd.newOid === ZERO_OID || !parents.has(cmd.oldOid)) &&
-              results.some((result) => result.ref === cmd.ref && result.ok),
-          );
           const finalizeMs = yield* since(finalizeStarted);
           // The per-row flip, off the response path (DESIGN §22.14).
           yield* state.waitUntil(flipPush(input.pushId).pipe(Effect.ignore));
@@ -4876,7 +4827,6 @@ export const GitRepoLive = GitRepo.make(
           yield* state.waitUntil(
             upsertJob("gc", null).pipe(
               Effect.flatMap(() => armAlarmAt(Date.now() + STAGING_TTL_MS)),
-              Effect.flatMap(() => (orphaning ? requestGcSoon : ensureGcScheduled)),
               Effect.flatMap(() => shouldCompact(sql)),
               Effect.flatMap((due) =>
                 due

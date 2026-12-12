@@ -300,7 +300,8 @@ export const GcStatus = Schema.Struct({
       finishedAt: Schema.Number,
       graceMs: Schema.Number,
       stats: GcStats,
-      nextAt: Schema.Number,
+      /** When a run could delete what this one kept back (null: nothing kept). */
+      nextAt: Schema.NullOr(Schema.Number),
     }),
   ),
   next: Schema.NullOr(

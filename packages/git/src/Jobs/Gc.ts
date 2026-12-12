@@ -39,8 +39,13 @@ import * as Stream from "effect/Stream";
  *
  * **The grace period.** An object is deleted only when two marks at least
  * the grace period apart (14 days by default, like `git gc`'s prune expiry)
- * both found it unreachable. A run that finds new candidates schedules the
- * follow-up that can delete them.
+ * both found it unreachable. A run that finds new candidates reports when a
+ * follow-up could delete them (`GcRunSummary.nextAt`).
+ *
+ * **Triggers.** A run starts only when the host asks (`startGc`); the
+ * engine never schedules one itself. A host that runs many repositories
+ * picks which to collect and when (GitApprove: a central batch by need).
+ * The alarm still advances a run in progress and deletes queued R2 keys.
  *
  * **Races** (the reason for every rule here):
  *
@@ -114,11 +119,11 @@ import type { SqlClient } from "../Store/Sql.ts";
 
 /** Default grace period: an object is deleted only after this long unreachable. */
 export const GC_DEFAULT_GRACE_MS = 14 * 24 * 60 * 60 * 1000;
-/** A repository is collected at least this often (the alarm re-arms itself). */
-export const GC_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
-/** A run asked for by a ref deletion or a forced update starts this long after it. */
-export const GC_AFTER_ORPHAN_DELAY_MS = 60 * 60 * 1000;
-/** ... and no sooner than this after the previous run finished. */
+/**
+ * A candidate a run kept past its grace period (reached from a recent one,
+ * or newer than a push then staging) is due again no sooner than this
+ * after the run (the summary's `nextAt`).
+ */
 export const GC_MIN_SPACING_MS = 6 * 60 * 60 * 1000;
 /** R2 bytes are deleted this long after the rows that referenced them. */
 export const GC_DELETE_DELAY_MS = 60 * 60 * 1000;
@@ -231,8 +236,8 @@ export interface GcRunSummary {
   readonly finishedAt: number;
   readonly graceMs: number;
   readonly stats: GcStats;
-  /** When the next run is due (a follow-up for deferred candidates, or the interval). */
-  readonly nextAt: number;
+  /** When a run could delete the candidates this one deferred (null: none). */
+  readonly nextAt: number | null;
 }
 
 /** One R2 key queued for deletion (config `gc_pending_delete`). */
